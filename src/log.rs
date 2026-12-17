@@ -1,12 +1,45 @@
-use crate::wireguard_nt_raw;
+use crate::{rustguard_raw, wireguard_nt_raw};
 use tracing::{debug, error, warn};
 use widestring::U16CStr;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-/// Sets the logger wireguard will use when logging. Maps to the wireguardSetLogger C function
+/// The callback given to [`set_logger`], called by [`log_sink`]
+static LOGGER: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// rustguard's log sink, forwarding to the callback given to [`set_logger`]. The log levels have
+/// the same values as wireguard's.
+unsafe extern "system" fn log_sink(
+    _context: *mut core::ffi::c_void,
+    level: rustguard_raw::RG_LOG_LEVEL,
+    timestamp: u64,
+    message: rustguard_raw::LPCWSTR,
+) {
+    let logger = LOGGER.load(Ordering::Acquire);
+    if !logger.is_null() {
+        //SAFETY: LOGGER only ever holds a WIREGUARD_LOGGER_CALLBACK function, stored by set_logger
+        let logger = unsafe {
+            std::mem::transmute::<
+                *mut (),
+                unsafe extern "C" fn(wireguard_nt_raw::WIREGUARD_LOGGER_LEVEL, u64, *const u16),
+            >(logger)
+        };
+        unsafe { logger(level, timestamp, message) };
+    }
+}
+
+/// Sets the logger wireguard will use when logging. Maps to the RgSetLogSink C function
 pub fn set_logger(wireguard: &crate::Wireguard, f: wireguard_nt_raw::WIREGUARD_LOGGER_CALLBACK) {
-    unsafe { wireguard.WireGuardSetLogger(f) };
+    match f {
+        Some(f) => {
+            LOGGER.store(f as *mut (), Ordering::Release);
+            unsafe { (wireguard.RgSetLogSink)(Some(log_sink), std::ptr::null_mut()) };
+        }
+        None => {
+            unsafe { (wireguard.RgSetLogSink)(None, std::ptr::null_mut()) };
+            LOGGER.store(std::ptr::null_mut(), Ordering::Release);
+        }
+    }
 }
 
 /// What level of logging this adapter is using

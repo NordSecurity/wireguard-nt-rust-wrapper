@@ -1,5 +1,8 @@
 //! Safe rust idiomatic bindings for the WireGuard NT C library: <https://git.zx2c4.com/wireguard-nt/about>
 //!
+//! This fork drives rustguard-nt's rustguard.dll (its `Rg*` C API) behind the same Rust API, so
+//! that it can replace wireguard.dll without changes to the users of this crate.
+//!
 //! Features of the WireGuard NT library are wrapped using pure rust types and functions to make
 //! usage ergonomic.
 //!
@@ -93,6 +96,10 @@ pub mod util;
 )]
 mod wireguard_nt_raw;
 
+//Hand written bindings to rustguard.dll, which this fork drives in place of wireguard.dll
+#[allow(non_snake_case, dead_code, non_camel_case_types, clippy::all)]
+mod rustguard_raw;
+
 pub(crate) const MAX_NAME: usize = 256;
 
 pub use crate::adapter::*;
@@ -100,8 +107,8 @@ pub use crate::log::*;
 pub use crate::util::get_running_driver_version;
 
 use libloading::AsFilename;
+pub use rustguard_raw::rustguard as Sys;
 use std::sync::Arc;
-pub use wireguard_nt_raw::wireguard as Sys;
 
 use thiserror::Error;
 
@@ -153,7 +160,7 @@ impl std::ops::Deref for Wireguard {
 ///
 /// For more information see [`libloading`]'s dynamic library safety guarantees: [`libloading`][`libloading::Library::new`]
 pub unsafe fn load() -> std::result::Result<Wireguard, libloading::Error> {
-    load_from_path("wireguard")
+    load_from_path("rustguard")
 }
 
 /// Attempts to load the wireguard library as a dynamic library from the given path.
@@ -172,7 +179,7 @@ pub unsafe fn load_from_path<P>(path: P) -> std::result::Result<Wireguard, liblo
 where
     P: AsFilename,
 {
-    Ok(Wireguard(Arc::new(wireguard_nt_raw::wireguard::new(path)?)))
+    Ok(Wireguard(Arc::new(rustguard_raw::rustguard::new(path)?)))
 }
 
 /// Attempts to load the WireGuard NT library from an existing [`libloading::Library`].
@@ -189,9 +196,9 @@ pub unsafe fn load_from_library<L>(library: L) -> std::result::Result<Wireguard,
 where
     L: Into<libloading::Library>,
 {
-    Ok(Wireguard(Arc::new(
-        wireguard_nt_raw::wireguard::from_library(library)?,
-    )))
+    Ok(Wireguard(Arc::new(rustguard_raw::rustguard::from_library(
+        library,
+    )?)))
 }
 
 // The error type
