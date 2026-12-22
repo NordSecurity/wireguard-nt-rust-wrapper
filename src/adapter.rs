@@ -1,4 +1,3 @@
-use std::mem::{align_of, size_of};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::ptr;
 use std::sync::Arc;
@@ -7,9 +6,7 @@ use std::time::{Duration, SystemTime};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use widestring::U16CString;
 use windows_sys::Win32::{
-    Foundation::{
-        GetLastError, ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS,
-    },
+    Foundation::{ERROR_INVALID_STATE, ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS},
     NetworkManagement::{
         IpHelper::{
             CreateIpForwardEntry2, CreateUnicastIpAddressEntry, GetIpInterfaceEntry,
@@ -19,35 +16,30 @@ use windows_sys::Win32::{
         Ndis,
     },
     Networking::{
-        WinSock::{IpDadStatePreferred, AF_INET, AF_INET6},
+        WinSock::{IpDadStatePreferred, AF_INET, AF_INET6, SOCKADDR_INET},
         WinSock::{IN6_ADDR, IN_ADDR},
     },
 };
 
 use crate::log::AdapterLoggingLevel;
-use crate::util::{self, StructReader, UnsafeHandle};
-use crate::wireguard_nt_raw::{
-    _NET_LUID_LH, GUID, WIREGUARD_ALLOWED_IP, WIREGUARD_INTERFACE, WIREGUARD_INTERFACE_FLAG,
-    WIREGUARD_PEER, WIREGUARD_PEER_FLAG,
-};
+use crate::rustguard_raw::{self, *};
+use crate::util::UnsafeHandle;
+use crate::wireguard_nt_raw::{WIREGUARD_INTERFACE_FLAG, WIREGUARD_PEER_FLAG};
 use crate::{Error, Result, Wireguard};
 
 /// Representation of a wireGuard adapter with safe idiomatic bindings to the functionality provided by
-/// the WireGuard* C functions.
+/// the Rg* C functions of rustguard.dll.
 ///
 /// The [`Adapter::create`] and [`Adapter::open`] functions serve as the entry point to using
 /// wireguard functionality
-use crate::wireguard_nt_raw;
-
-use std::net::IpAddr;
 use wireguard_uapi::{get, xplatform::set};
 
-/// `Adapter` holds the `WIREGUARD_ADAPTER_HANDLE` and it's related functionality via `wireguard` wrapper
+/// `Adapter` holds the `RG_TUNNEL` handle and it's related functionality via `rustguard` wrapper
 pub struct Adapter {
-    /// WIREGUARD_ADAPTER_HANDLE
-    adapter: UnsafeHandle<wireguard_nt_raw::WIREGUARD_ADAPTER_HANDLE>,
-    /// Wireguard-NT wrapper
-    wireguard: Arc<wireguard_nt_raw::wireguard>,
+    /// RG_TUNNEL
+    adapter: UnsafeHandle<*mut RG_TUNNEL>,
+    /// rustguard wrapper
+    wireguard: Arc<rustguard_raw::rustguard>,
 }
 
 /// Representation of a WireGuard peer when setting the config
@@ -82,6 +74,8 @@ pub struct SetInterface {
 
     /// The public key of this interface.
     /// If this is `None`, the public key is generated from the private key
+    ///
+    /// rustguard always derives the public key from the private key, so this is ignored
     pub public_key: Option<[u8; 32]>,
 
     /// The private key of this interface
@@ -117,6 +111,14 @@ fn win_error(context: &str, error_code: u32) -> Result<()> {
     Err(Error::Windows(context.to_string(), e))
 }
 
+/// Rg* functions return a Win32 error code instead of setting the last error
+fn rg_result(error_code: DWORD) -> Result<()> {
+    match error_code {
+        ERROR_SUCCESS => Ok(()),
+        e => Err(Error::Driver(std::io::Error::from_raw_os_error(e as i32))),
+    }
+}
+
 pub const WIREGUARD_STATE_DOWN: i32 = 0;
 pub const WIREGUARD_STATE_UP: i32 = 1;
 
@@ -141,12 +143,157 @@ bitflags::bitflags! {
     }
 }
 
-impl Adapter {
-    //TODO: Call get last error for error information on failure and improve error types
+fn to_sockaddr_inet(endpoint: &SocketAddr) -> SOCKADDR_INET {
+    // Safety: the zero bit pattern is a valid SOCKADDR_INET
+    let mut sockaddr: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+    match endpoint {
+        SocketAddr::V4(v4) => unsafe {
+            sockaddr.Ipv4.sin_family = AF_INET;
+            //Make sure to put the port in network byte order
+            sockaddr.Ipv4.sin_port = u16::from_ne_bytes(v4.port().to_be_bytes());
+            sockaddr.Ipv4.sin_addr = std::mem::transmute::<[u8; 4], IN_ADDR>(v4.ip().octets());
+        },
+        SocketAddr::V6(v6) => unsafe {
+            sockaddr.Ipv6.sin6_family = AF_INET6;
+            sockaddr.Ipv6.sin6_port = u16::from_ne_bytes(v6.port().to_be_bytes());
+            sockaddr.Ipv6.sin6_flowinfo = v6.flowinfo();
+            sockaddr.Ipv6.sin6_addr = std::mem::transmute::<[u8; 16], IN6_ADDR>(v6.ip().octets());
+            sockaddr.Ipv6.Anonymous.sin6_scope_id = v6.scope_id();
+        },
+    }
+    sockaddr
+}
 
+fn from_sockaddr_inet(sockaddr: &SOCKADDR_INET) -> Option<SocketAddr> {
+    // Safety: si_family is valid for every SOCKADDR_INET, and selects which of the others is
+    unsafe {
+        match sockaddr.si_family {
+            AF_INET => {
+                let octets = std::mem::transmute::<IN_ADDR, [u8; 4]>(sockaddr.Ipv4.sin_addr);
+                let port = u16::from_be(sockaddr.Ipv4.sin_port);
+                Some(SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::from(octets),
+                    port,
+                )))
+            }
+            AF_INET6 => {
+                let octets = sockaddr.Ipv6.sin6_addr.u.Byte;
+                let port = u16::from_be(sockaddr.Ipv6.sin6_port);
+                Some(SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(octets),
+                    port,
+                    sockaddr.Ipv6.sin6_flowinfo,
+                    sockaddr.Ipv6.Anonymous.sin6_scope_id,
+                )))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn to_prefix(ip: &IpNet) -> RG_PREFIX {
+    match ip {
+        IpNet::V4(v4) => RG_PREFIX {
+            Family: AF_INET,
+            Length: v4.prefix_len(),
+            Remove: 0,
+            Address: RG_PREFIX_ADDRESS {
+                V4: unsafe { std::mem::transmute::<[u8; 4], IN_ADDR>(v4.addr().octets()) },
+            },
+        },
+        IpNet::V6(v6) => RG_PREFIX {
+            Family: AF_INET6,
+            Length: v6.prefix_len(),
+            Remove: 0,
+            Address: RG_PREFIX_ADDRESS {
+                V6: unsafe { std::mem::transmute::<[u8; 16], IN6_ADDR>(v6.addr().octets()) },
+            },
+        },
+    }
+}
+
+fn from_prefix(prefix: &RG_PREFIX) -> IpNet {
+    // Safety: Family selects the union field RgTunnelQuery set
+    match prefix.Family {
+        AF_INET => {
+            let octets = unsafe { std::mem::transmute::<IN_ADDR, [u8; 4]>(prefix.Address.V4) };
+            IpNet::V4(Ipv4Net::new(Ipv4Addr::from(octets), prefix.Length).expect("prefix is valid"))
+        }
+        AF_INET6 => {
+            let octets = unsafe { prefix.Address.V6.u.Byte };
+            IpNet::V6(Ipv6Net::new(Ipv6Addr::from(octets), prefix.Length).expect("prefix is valid"))
+        }
+        family => panic!("Illegal address family {}", family),
+    }
+}
+
+fn new_peer_config(public_key: &[u8; 32]) -> RG_PEER_CONFIG {
+    // Safety: the zero bit pattern is a valid RG_PEER_CONFIG, and zero is what the Reserved
+    // fields must be
+    let mut peer: RG_PEER_CONFIG = unsafe { std::mem::zeroed() };
+    peer.PublicKey = *public_key;
+    peer.CipherSuite = RG_CIPHER_SUITE_NONE;
+    peer
+}
+
+/// A peer and the prefixes its RG_PEER_CONFIG points to
+struct PeerConfig {
+    peer: RG_PEER_CONFIG,
+    prefixes: Vec<RG_PREFIX>,
+}
+
+/// A status from RgTunnelQuery, freed with RgStatusFree when dropped
+struct Status<'a> {
+    status: *mut RG_STATUS,
+    wireguard: &'a rustguard_raw::rustguard,
+}
+
+impl Status<'_> {
+    fn status(&self) -> &RG_STATUS {
+        // Safety: RgTunnelQuery succeeded, so status points to a valid RG_STATUS
+        unsafe { &*self.status }
+    }
+
+    fn peers(&self) -> &[RG_PEER_STATUS] {
+        let status = self.status();
+        if status.PeerCount == 0 {
+            return &[];
+        }
+        // Safety: RgTunnelQuery reports PeerCount peers at Peers, living as long as the status
+        unsafe {
+            std::slice::from_raw_parts(
+                bits_ptr::<RG_PEER_STATUS>(status.Peers),
+                status.PeerCount as usize,
+            )
+        }
+    }
+}
+
+fn prefixes(peer: &RG_PEER_STATUS) -> &[RG_PREFIX] {
+    if peer.PrefixCount == 0 {
+        return &[];
+    }
+    // Safety: RgTunnelQuery reports PrefixCount prefixes at Prefixes, living as long as the status
+    unsafe {
+        std::slice::from_raw_parts(
+            bits_ptr::<RG_PREFIX>(peer.Prefixes),
+            peer.PrefixCount as usize,
+        )
+    }
+}
+
+impl Drop for Status<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.wireguard.RgStatusFree)(self.status) };
+    }
+}
+
+impl Adapter {
     /// Creates a new wireguard adapter inside the pool `pool` with name `name`
     ///
     /// Optionally a GUID can be specified that will become the GUID of this adapter once created.
+    ///
+    /// rustguard has no pools: `pool` becomes the tunnel type, as with wireguard-nt
     pub fn create(
         wireguard: &Wireguard,
         pool: &str,
@@ -162,38 +309,30 @@ impl Adapter {
             u128::from_ne_bytes(guid_bytes)
         });
         //SAFETY: guid is a unique integer so transmuting either all zeroes or the user's preferred
-        //guid to the WinAPI guid type is safe and will allow the Windows kernel to see our GUID
-        let guid_struct = unsafe { std::mem::transmute::<u128, GUID>(guid) };
-        //TODO: The guid of the adapter once created might differ from the one provided because of
-        //the byte order of the segments of the GUID struct that are larger than a byte. Verify
-        //that this works as expected
+        //guid to the WinAPI guid type is safe and will allow the Windows kernel to see our GUID.
+        //Transmuted the same way as for wireguard-nt, so that adapters keep their GUID.
+        let guid_struct = unsafe { std::mem::transmute::<u128, windows_sys::core::GUID>(guid) };
 
         crate::log::set_default_logger_if_unset(wireguard);
 
-        //SAFETY: the function is loaded from the wireguard dll properly, we are providing valid
-        //pointers, and all the strings are correct null terminated UTF-16. This safety rationale
-        //applies for all WireGuard* functions below
-        let result = unsafe {
-            wireguard.WireGuardCreateAdapter(
-                pool_utf16.as_ptr(),
-                name_utf16.as_ptr(),
-                &guid_struct as *const GUID,
-            )
+        let params = RG_TUNNEL_PARAMS {
+            Size: std::mem::size_of::<RG_TUNNEL_PARAMS>() as u32,
+            Reserved: 0,
+            Name: ptr_bits(name_utf16.as_ptr()),
+            TunnelType: ptr_bits(pool_utf16.as_ptr()),
+            Guid: ptr_bits(&guid_struct as *const windows_sys::core::GUID),
         };
+        let mut tunnel = ptr::null_mut();
 
-        if result.is_null() {
-            Err(Error::Driver(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("Failed to create adapter, last os error: {}", unsafe {
-                    GetLastError()
-                }),
-            )))
-        } else {
-            Ok(Self {
-                adapter: UnsafeHandle(result),
-                wireguard: Arc::clone(&wireguard.0),
-            })
-        }
+        //SAFETY: the function is loaded from the rustguard dll properly, we are providing valid
+        //pointers, and all the strings are correct null terminated UTF-16. This safety rationale
+        //applies for all Rg* functions below
+        rg_result(unsafe { (wireguard.RgTunnelCreate)(&params, &mut tunnel) })?;
+
+        Ok(Self {
+            adapter: UnsafeHandle(tunnel),
+            wireguard: Arc::clone(&wireguard.0),
+        })
     }
 
     /// Attempts to open an existing wireguard with name `name`.
@@ -202,21 +341,67 @@ impl Adapter {
 
         crate::log::set_default_logger_if_unset(wireguard);
 
-        let result = unsafe { wireguard.WireGuardOpenAdapter(name_utf16.as_ptr()) };
+        let mut tunnel = ptr::null_mut();
+        rg_result(unsafe { (wireguard.RgTunnelOpen)(name_utf16.as_ptr(), &mut tunnel) })?;
 
-        if result.is_null() {
-            Err(Error::Driver(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("WireGuardOpenAdapter failed, last os error: {}", unsafe {
-                    GetLastError()
-                }),
-            )))
-        } else {
-            Ok(Adapter {
-                adapter: UnsafeHandle(result),
-                wireguard: Arc::clone(&wireguard.0),
+        Ok(Adapter {
+            adapter: UnsafeHandle(tunnel),
+            wireguard: Arc::clone(&wireguard.0),
+        })
+    }
+
+    /// Applies a configuration change with RgTunnelApply
+    fn apply(
+        &self,
+        fields: RG_CONFIG_FIELDS,
+        options: RG_CONFIG_OPTIONS,
+        listen_port: u16,
+        private_key: [u8; 32],
+        mut peers: Vec<PeerConfig>,
+    ) -> Result<()> {
+        // `peers` is not touched again, so the prefixes stay where these pointers point
+        let peer_configs: Vec<RG_PEER_CONFIG> = peers
+            .iter_mut()
+            .map(|p| {
+                p.peer.Prefixes = ptr_bits(p.prefixes.as_ptr());
+                p.peer.PrefixCount = p.prefixes.len() as u32;
+                p.peer
             })
-        }
+            .collect();
+
+        let config = RG_CONFIG {
+            Size: std::mem::size_of::<RG_CONFIG>() as u32,
+            Fields: fields,
+            Options: options,
+            ListenPort: listen_port,
+            AllowedCipherSuites: 0,
+            Reserved: 0,
+            PrivateKey: private_key,
+            Peers: ptr_bits(peer_configs.as_ptr()),
+            PeerCount: peer_configs.len() as u32,
+            Reserved2: 0,
+        };
+
+        rg_result(unsafe { (self.wireguard.RgTunnelApply)(self.adapter.0, &config) })
+    }
+
+    /// Reports the tunnel's configuration and counters with RgTunnelQuery
+    fn query(&self) -> Result<Status<'_>> {
+        let mut status = ptr::null_mut();
+        rg_result(unsafe { (self.wireguard.RgTunnelQuery)(self.adapter.0, &mut status) })?;
+        Ok(Status {
+            status,
+            wireguard: &self.wireguard,
+        })
+    }
+
+    /// Reports the tunnel's LUID, network GUID and state with RgTunnelGetInfo
+    fn info(&self) -> Result<RG_TUNNEL_INFO> {
+        // Safety: the zero bit pattern is a valid RG_TUNNEL_INFO
+        let mut info: RG_TUNNEL_INFO = unsafe { std::mem::zeroed() };
+        info.Size = std::mem::size_of::<RG_TUNNEL_INFO>() as u32;
+        rg_result(unsafe { (self.wireguard.RgTunnelGetInfo)(self.adapter.0, &mut info) })?;
+        Ok(info)
     }
 
     /// Sets the wireguard configuration of this adapter using xplatform structures
@@ -224,306 +409,126 @@ impl Adapter {
     ///
     /// This is reimplementation of wg-nt-wrapper set_config() function with
     /// return type that is compatible with telio::Adapter type.
-    ///
-    /// # Panics
-    /// 1. If writing to WIREGUARD_INTERFACE allocation would overflow the buffer.
-    /// 2. If the writer's internal pointer does not meet the alignment requirements of WIREGUARD_INTERFACE.
     pub fn set_config_uapi(&self, config: &set::Device) -> Result<()> {
-        use wireguard_nt_raw::*;
+        let mut fields = 0;
+        let mut options = 0;
+        let mut private_key = [0u8; 32];
+        let mut listen_port = 0;
 
-        let peer_size: usize = config
+        if let Some(replace_peers) = config.replace_peers {
+            if replace_peers {
+                options |= RG_CONFIG_REPLACE_PEERS;
+            }
+        }
+
+        if let Some(key) = &config.private_key {
+            fields |= RG_CONFIG_PRIVATE_KEY;
+            private_key.copy_from_slice(key.as_ref());
+        }
+
+        if let Some(port) = config.listen_port {
+            fields |= RG_CONFIG_LISTEN_PORT;
+            listen_port = port;
+        }
+
+        let peers = config
             .peers
             .iter()
-            .map(|p| {
-                size_of::<WIREGUARD_PEER>()
-                    + p.allowed_ips.len() * size_of::<WIREGUARD_ALLOWED_IP>()
-            })
-            .sum();
-
-        let size: usize = size_of::<WIREGUARD_INTERFACE>() + peer_size;
-        let align = align_of::<WIREGUARD_INTERFACE>();
-
-        let mut writer = util::StructWriter::new(size, align);
-        //Most of this function is writing data into `writer`, in a format that wireguard expects
-        //so that it can decode the data when we call WireGuardSetConfiguration
-
-        // Safety:
-        // 1. `writer` has the correct alignment for a `WIREGUARD_INTERFACE`
-        // 2. Nothing has been written to writer so the internal pointer must be aligned
-        let interface: &mut WIREGUARD_INTERFACE = unsafe { writer.write() };
-        interface.Flags = {
-            let mut flags: InterfaceFlags = InterfaceFlags::empty();
-
-            if let Some(replace_peers) = config.replace_peers {
-                if replace_peers {
-                    flags |= InterfaceFlags::REPLACE_PEERS;
-                }
-            }
-
-            if let Some(private_key) = &config.private_key {
-                flags |= InterfaceFlags::HAS_PRIVATE_KEY;
-                interface.PrivateKey.copy_from_slice(private_key.as_ref());
-            }
-
-            // field doesn't exist
-            /*if let Some(pub_key) = &config.public_key {
-                flags |= InterfaceFlags::HAS_PUBLIC_KEY;
-                interface.PublicKey.copy_from_slice(pub_key);
-            }*/
-
-            if let Some(listen_port) = config.listen_port {
-                flags |= InterfaceFlags::HAS_LISTEN_PORT;
-                interface.ListenPort = listen_port;
-            }
-
-            flags.bits()
-        };
-
-        interface.PeersCount = config.peers.len() as u32;
-
-        for peer in &config.peers {
-            // Safety:
-            // `align_of::<WIREGUARD_INTERFACE` is 8, WIREGUARD_PEER has no special alignment
-            // requirements, and writer is already aligned to hold `WIREGUARD_INTERFACE` structs,
-            // therefore we uphold the alignment requirements of `write`
-            let wg_peer: &mut WIREGUARD_PEER = unsafe { writer.write() };
-
-            wg_peer.Flags = {
-                let mut flags = PeerFlags::HAS_PUBLIC_KEY;
-                wg_peer.PublicKey.copy_from_slice(&peer.public_key);
+            .map(|peer| {
+                let mut rg_peer = new_peer_config(&peer.public_key);
 
                 if let Some(preshared_key) = &peer.preshared_key {
-                    flags |= PeerFlags::HAS_PRESHARED_KEY;
-                    wg_peer.PresharedKey.copy_from_slice(preshared_key.as_ref());
+                    rg_peer.Fields |= RG_PEER_PRESHARED_KEY;
+                    rg_peer.PresharedKey.copy_from_slice(preshared_key.as_ref());
                 }
 
                 if let Some(keep_alive) = peer.persistent_keepalive_interval {
-                    flags |= PeerFlags::HAS_PERSISTENT_KEEPALIVE;
-                    wg_peer.PersistentKeepalive = keep_alive;
+                    rg_peer.Fields |= RG_PEER_KEEPALIVE;
+                    rg_peer.KeepaliveSeconds = keep_alive;
                 }
 
                 if let Some(endpoint) = peer.endpoint {
-                    flags |= PeerFlags::HAS_ENDPOINT;
-                    match endpoint {
-                        SocketAddr::V4(v4) => {
-                            let addr = unsafe { std::mem::transmute(v4.ip().octets()) };
-                            wg_peer.Endpoint.Ipv4.sin_family = AF_INET as u16;
-                            //Make sure to put the port in network byte order
-                            wg_peer.Endpoint.Ipv4.sin_port =
-                                u16::from_ne_bytes(v4.port().to_be_bytes());
-                            wg_peer.Endpoint.Ipv4.sin_addr = addr;
-                        }
-                        SocketAddr::V6(v6) => {
-                            let addr = unsafe { std::mem::transmute(v6.ip().octets()) };
-                            wg_peer.Endpoint.Ipv6.sin6_family = AF_INET6 as u16;
-                            wg_peer.Endpoint.Ipv6.sin6_port =
-                                u16::from_ne_bytes(v6.port().to_be_bytes());
-                            wg_peer.Endpoint.Ipv6.sin6_addr = addr;
-                        }
-                    }
+                    rg_peer.Fields |= RG_PEER_ENDPOINT;
+                    rg_peer.Endpoint = to_sockaddr_inet(&endpoint);
                 }
 
-                if let Some(update) = peer.update_only {
-                    if update {
-                        flags |= PeerFlags::UPDATE;
-                    }
+                if let Some(true) = peer.update_only {
+                    rg_peer.Options |= RG_PEER_UPDATE_ONLY;
                 }
 
-                if let Some(remove) = peer.remove {
-                    if remove {
-                        flags |= PeerFlags::REMOVE;
-                    }
+                if let Some(true) = peer.remove {
+                    rg_peer.Options |= RG_PEER_REMOVE;
                 }
 
-                if let Some(replace) = peer.replace_allowed_ips {
-                    if replace {
-                        flags |= PeerFlags::REPLACE_ALLOWED_IPS;
-                    }
+                if let Some(true) = peer.replace_allowed_ips {
+                    rg_peer.Options |= RG_PEER_REPLACE_PREFIXES;
                 }
 
-                flags.bits()
-            };
+                let prefixes = peer
+                    .allowed_ips
+                    .iter()
+                    .filter_map(|ip| IpNet::new(ip.ipaddr, ip.cidr_mask).ok())
+                    .map(|ip| to_prefix(&ip))
+                    .collect();
 
-            wg_peer.AllowedIPsCount = peer.allowed_ips.len() as u32;
-
-            for ip in &peer.allowed_ips {
-                // Safety:
-                // Same as above, `writer` is aligned because it was aligned before
-                let wg_allowed_ip: &mut WIREGUARD_ALLOWED_IP = unsafe { writer.write() };
-                match IpNet::new(ip.ipaddr, ip.cidr_mask) {
-                    Ok(allowed_ip) => match allowed_ip {
-                        IpNet::V4(v4) => {
-                            let addr = unsafe { std::mem::transmute(v4.addr().octets()) };
-                            wg_allowed_ip.Address.V4 = addr;
-                            wg_allowed_ip.AddressFamily = AF_INET as u16;
-                            wg_allowed_ip.Cidr = v4.prefix_len();
-                        }
-                        IpNet::V6(v6) => {
-                            let addr = unsafe { std::mem::transmute(v6.addr().octets()) };
-                            wg_allowed_ip.Address.V6 = addr;
-                            wg_allowed_ip.AddressFamily = AF_INET6 as u16;
-                            wg_allowed_ip.Cidr = v6.prefix_len();
-                        }
-                    },
-                    Err(_) => {}
+                PeerConfig {
+                    peer: rg_peer,
+                    prefixes,
                 }
-            }
-        }
+            })
+            .collect();
 
-        //Make sure that our allocation math was correct and that we filled all of writer
-        debug_assert!(writer.is_full());
-
-        let result = unsafe {
-            self.wireguard.WireGuardSetConfiguration(
-                self.adapter.0,
-                writer.ptr().cast(),
-                size as u32,
-            )
-        };
-
-        match result {
-            0 => Err(Error::Driver(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!(
-                    "WireGuardSetConfiguration failed, last os error: {}",
-                    unsafe { GetLastError() }
-                ),
-            ))),
-            _ => Ok(()),
-        }
+        self.apply(fields, options, listen_port, private_key, peers)
     }
 
     /// Sets the wireguard configuration of this adapter
     pub fn set_config(&self, config: &SetInterface) -> Result<()> {
-        use wireguard_nt_raw::*;
+        let mut fields = 0;
+        let mut private_key = [0u8; 32];
+        let mut listen_port = 0;
 
-        let peer_size: usize = config
+        if let Some(key) = &config.private_key {
+            fields |= RG_CONFIG_PRIVATE_KEY;
+            private_key = *key;
+        }
+
+        if let Some(port) = config.listen_port {
+            fields |= RG_CONFIG_LISTEN_PORT;
+            listen_port = port;
+        }
+
+        let peers = config
             .peers
             .iter()
-            .map(|p| {
-                size_of::<WIREGUARD_PEER>()
-                    + p.allowed_ips.len() * size_of::<WIREGUARD_ALLOWED_IP>()
-            })
-            .sum::<usize>();
+            .map(|peer| {
+                let mut rg_peer = new_peer_config(&peer.public_key.unwrap_or_default());
 
-        let size = size_of::<WIREGUARD_INTERFACE>() + peer_size;
-        let align = align_of::<WIREGUARD_INTERFACE>();
+                rg_peer.Fields |= RG_PEER_ENDPOINT;
+                rg_peer.Endpoint = to_sockaddr_inet(&peer.endpoint);
 
-        let mut writer = util::StructWriter::new(size, align);
-        //Most of this function is writing data into `writer`, in a format that wireguard expects
-        //so that it can decode the data when we call WireGuardSetConfiguration
-
-        // Safety:
-        // 1. `writer` has the correct alignment for a `WIREGUARD_INTERFACE`
-        // 2. Nothing has been written to writer so the internal pointer must be aligned
-        let interface = unsafe { writer.write::<WIREGUARD_INTERFACE>() };
-        interface.Flags = {
-            let mut flags = InterfaceFlags::REPLACE_PEERS;
-            if let Some(private_key) = &config.private_key {
-                flags |= InterfaceFlags::HAS_PRIVATE_KEY;
-                interface.PrivateKey.copy_from_slice(private_key);
-            }
-            if let Some(pub_key) = &config.public_key {
-                flags |= InterfaceFlags::HAS_PUBLIC_KEY;
-                interface.PublicKey.copy_from_slice(pub_key);
-            }
-
-            if let Some(listen_port) = config.listen_port {
-                flags |= InterfaceFlags::HAS_LISTEN_PORT;
-                interface.ListenPort = listen_port;
-            }
-
-            flags.bits()
-        };
-        interface.PeersCount = config.peers.len() as u32;
-
-        for peer in &config.peers {
-            // Safety:
-            // `align_of::<WIREGUARD_INTERFACE` is 8, WIREGUARD_PEER has no special alignment
-            // requirements, and writer is already aligned to hold `WIREGUARD_INTERFACE` structs,
-            // therefore we uphold the alignment requirements of `write`
-            let wg_peer = unsafe { writer.write::<WIREGUARD_PEER>() };
-
-            wg_peer.Flags = {
-                let mut flags = PeerFlags::HAS_ENDPOINT;
-                if let Some(pub_key) = &peer.public_key {
-                    flags |= PeerFlags::HAS_PUBLIC_KEY;
-                    wg_peer.PublicKey.copy_from_slice(pub_key);
-                }
                 if let Some(preshared_key) = &peer.preshared_key {
-                    flags |= PeerFlags::HAS_PRESHARED_KEY;
-                    wg_peer.PresharedKey.copy_from_slice(preshared_key);
+                    rg_peer.Fields |= RG_PEER_PRESHARED_KEY;
+                    rg_peer.PresharedKey = *preshared_key;
                 }
                 if let Some(keep_alive) = peer.keep_alive {
-                    flags |= PeerFlags::HAS_PERSISTENT_KEEPALIVE;
-                    wg_peer.PersistentKeepalive = keep_alive;
+                    rg_peer.Fields |= RG_PEER_KEEPALIVE;
+                    rg_peer.KeepaliveSeconds = keep_alive;
                 }
-                flags.bits()
-            };
 
-            match peer.endpoint {
-                SocketAddr::V4(v4) => unsafe {
-                    let addr = std::mem::transmute::<[u8; 4], in_addr>(v4.ip().octets());
-                    wg_peer.Endpoint.Ipv4.sin_family = AF_INET;
-                    //Make sure to put the port in network byte order
-                    wg_peer.Endpoint.Ipv4.sin_port = u16::from_ne_bytes(v4.port().to_be_bytes());
-                    wg_peer.Endpoint.Ipv4.sin_addr = addr;
-                },
-                SocketAddr::V6(v6) => unsafe {
-                    let addr = std::mem::transmute::<[u8; 16], in6_addr>(v6.ip().octets());
-                    wg_peer.Endpoint.Ipv6.sin6_family = AF_INET6;
-                    wg_peer.Endpoint.Ipv4.sin_port = u16::from_ne_bytes(v6.port().to_be_bytes());
-                    wg_peer.Endpoint.Ipv6.sin6_addr = addr;
-                },
-            }
-
-            wg_peer.AllowedIPsCount = peer.allowed_ips.len() as u32;
-
-            for allowed_ip in &peer.allowed_ips {
-                // Safety:
-                // Same as above, `writer` is aligned because it was aligned before
-                let wg_allowed_ip = unsafe { writer.write::<WIREGUARD_ALLOWED_IP>() };
-                match allowed_ip {
-                    IpNet::V4(v4) => {
-                        let addr =
-                            unsafe { std::mem::transmute::<[u8; 4], in_addr>(v4.addr().octets()) };
-                        wg_allowed_ip.Address.V4 = addr;
-                        wg_allowed_ip.AddressFamily = AF_INET;
-                        wg_allowed_ip.Cidr = v4.prefix_len();
-                    }
-                    IpNet::V6(v6) => {
-                        let addr = unsafe {
-                            std::mem::transmute::<[u8; 16], in6_addr>(v6.addr().octets())
-                        };
-                        wg_allowed_ip.Address.V6 = addr;
-                        wg_allowed_ip.AddressFamily = AF_INET6;
-                        wg_allowed_ip.Cidr = v6.prefix_len();
-                    }
+                PeerConfig {
+                    peer: rg_peer,
+                    prefixes: peer.allowed_ips.iter().map(to_prefix).collect(),
                 }
-            }
-        }
+            })
+            .collect();
 
-        //Make sure that our allocation math was correct and that we filled all of writer
-        debug_assert!(writer.is_full());
-
-        let result = unsafe {
-            self.wireguard.WireGuardSetConfiguration(
-                self.adapter.0,
-                writer.ptr().cast(),
-                size as u32,
-            )
-        };
-
-        match result {
-            0 => Err(Error::Driver(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!(
-                    "WireGuardSetConfiguration failed, last os error: {}",
-                    unsafe { GetLastError() }
-                ),
-            ))),
-            _ => Ok(()),
-        }
+        self.apply(
+            fields,
+            RG_CONFIG_REPLACE_PEERS,
+            listen_port,
+            private_key,
+            peers,
+        )
     }
 
     /// Assigns this adapter an ip address and adds route(s) so that packets sent
@@ -639,85 +644,48 @@ impl Adapter {
 
     /// Get the state of this adapter
     pub fn is_up(&self) -> Result<bool> {
-        let mut state = 0;
-        let success = unsafe {
-            self.wireguard
-                .WireGuardGetAdapterState(self.adapter.0, &mut state)
-                != 0
-        };
-        if success {
-            Ok(state == WIREGUARD_STATE_UP)
-        } else {
-            Err(Error::Driver(std::io::Error::last_os_error()))
-        }
+        Ok(self.get_adapter_state()? == WIREGUARD_STATE_UP)
     }
 
     /// Puts this adapter into the up state
     pub fn up(&self) -> Result<()> {
-        let success = unsafe {
-            self.wireguard
-                .WireGuardSetAdapterState(self.adapter.0, WIREGUARD_STATE_UP)
-                != 0
-        };
-        if success {
-            Ok(())
-        } else {
-            Err(Error::Driver(std::io::Error::last_os_error()))
-        }
+        rg_result(unsafe { (self.wireguard.RgTunnelSetUp)(self.adapter.0, 1) })
     }
 
     /// Puts this adapter into the down state
     pub fn down(&self) -> Result<()> {
-        let success = unsafe {
-            self.wireguard
-                .WireGuardSetAdapterState(self.adapter.0, WIREGUARD_STATE_DOWN)
-                != 0
-        };
-        if success {
-            Ok(())
-        } else {
-            Err(Error::Driver(std::io::Error::last_os_error()))
-        }
+        rg_result(unsafe { (self.wireguard.RgTunnelSetUp)(self.adapter.0, 0) })
     }
 
-    /// Retrieves the adapter link state (up/down)
+    /// Retrieves the adapter link state (up/down), as [`WIREGUARD_STATE_UP`] or
+    /// [`WIREGUARD_STATE_DOWN`]
     pub fn get_adapter_state(&self) -> Result<i32> {
-        unsafe {
-            let mut adapter_state: i32 = 0;
-            let ret = self
-                .wireguard
-                .WireGuardGetAdapterState(self.adapter.0, &mut adapter_state);
-            if 0 != ret {
-                Ok(adapter_state)
-            } else {
-                Err(Error::Driver(std::io::Error::last_os_error()))
-            }
+        match self.info()?.State {
+            RG_TUNNEL_STATE_UP => Ok(WIREGUARD_STATE_UP),
+            RG_TUNNEL_STATE_DOWN => Ok(WIREGUARD_STATE_DOWN),
+            // The driver could not be asked, which wireguard-nt reports as a failure
+            _ => Err(Error::Driver(std::io::Error::from_raw_os_error(
+                ERROR_INVALID_STATE as i32,
+            ))),
         }
     }
 
     /// Returns the adapter's LUID.
     /// This is a 64bit unique identifier that windows uses when referencing this adapter
     pub fn get_luid(&self) -> u64 {
-        let mut luid = 0u64;
-        let ptr = &mut luid as *mut u64 as *mut _NET_LUID_LH;
-        unsafe { self.wireguard.WireGuardGetAdapterLUID(self.adapter.0, ptr) };
-        luid
+        self.info().map(|info| info.Luid).unwrap_or(0)
     }
 
     /// Sets the logging level of this adapter
     ///
     /// Log messages will be sent to the current logger (set using [`crate::set_logger`])
     pub fn set_logging(&self, level: AdapterLoggingLevel) -> bool {
-        let level = match level {
-            AdapterLoggingLevel::Off => 0,
-            AdapterLoggingLevel::On => 1,
-            AdapterLoggingLevel::OnWithPrefix => 2,
+        let mode = match level {
+            AdapterLoggingLevel::Off => RG_DRIVER_LOG_OFF,
+            AdapterLoggingLevel::On => RG_DRIVER_LOG_ON,
+            AdapterLoggingLevel::OnWithPrefix => RG_DRIVER_LOG_ON_WITH_INDEX,
         };
-        unsafe {
-            self.wireguard
-                .WireGuardSetAdapterLogging(self.adapter.0, level)
-                != 0
-        }
+        unsafe { (self.wireguard.RgTunnelSetDriverLog)(self.adapter.0, mode) == ERROR_SUCCESS }
     }
 
     // Conversion from Windows NT time format (UTC, 100ns since 1/1/1601)
@@ -740,119 +708,34 @@ impl Adapter {
     ///
     /// It also fixes wrapper issues with timestamp underflow, and sets all
     /// required fields, e.g. flags, appropriately
-    ///
-    /// # Panics
-    /// 1. If reading WIREGUARD_INTERFACE, WIREGUARD_PEER or WIREGUARD_ALLOWED_IP would overflow the buffer.
-    /// 2. If the internal pointer does not meet the alignment requirements of the above structures.
     pub fn get_config_uapi(&self) -> Result<get::Device> {
-        // calling wireguard.WireGuardGetConfiguration with Bytes = 0 returns ERROR_MORE_DATA
-        // and updates Bytes to the correct value
+        let status = self.query()?;
+        let interface = status.status();
 
-        let mut size = 0u32;
-        let res = unsafe {
-            self.wireguard.WireGuardGetConfiguration(
-                self.adapter.0,
-                std::ptr::null_mut(),
-                &mut size as _,
-            )
-        };
-        if windows_sys::Win32::Foundation::TRUE == res {
-            // This should not happen: WireGuard just successfully returned size=0
-            return Err(Error::Driver(std::io::Error::from_raw_os_error(
-                ERROR_NO_DATA as i32,
-            )));
-        }
-        let win32_error = unsafe { GetLastError() };
-        if ERROR_MORE_DATA != win32_error {
-            return Err(Error::Driver(std::io::Error::last_os_error()));
-        }
-        if 0 == size {
-            // This should not happen: WireGuard indicated ERROR_MORE_DATA, but returned size=0
-            return Err(Error::Driver(std::io::Error::from_raw_os_error(
-                ERROR_NO_DATA as i32,
-            )));
-        }
-
-        let align = align_of::<WIREGUARD_INTERFACE>();
-        let mut reader = StructReader::new(size as usize, align);
-        let res = unsafe {
-            self.wireguard.WireGuardGetConfiguration(
-                self.adapter.0,
-                reader.ptr_mut().cast(),
-                &mut size as _,
-            )
-        };
-        if windows_sys::Win32::Foundation::FALSE == res {
-            return Err(Error::Driver(std::io::Error::last_os_error()));
-        }
-
-        // # Safety:
-        // 1. `WireGuardGetConfiguration` writes a `WIREGUARD_INTERFACE` at offset 0 to the buffer we give it.
-        // 2. The buffer's alignment is set to be the proper alignment for a `WIREGUARD_INTERFACE` by the line above
-        // 3. We calculate the size of `reader` with the first call to `WireGuardGetConfiguration`. Wireguard writes at
-        //    least one `WIREGUARD_INTERFACE`, and size is updated accordingly, therefore `reader`'s allocation is at least
-        //    the size of a `WIREGUARD_INTERFACE`
-        let wireguard_interface = unsafe { reader.read::<WIREGUARD_INTERFACE>() };
         let mut wg_interface = get::Device {
             ifindex: 0,
             ifname: String::new(),
             //unused on Windows
             fwmark: 0,
-            listen_port: wireguard_interface.ListenPort,
-            private_key: Some(wireguard_interface.PrivateKey.into()),
-            public_key: Some(wireguard_interface.PublicKey.into()),
-            peers: Vec::with_capacity(wireguard_interface.PeersCount as usize),
+            listen_port: interface.ListenPort,
+            private_key: Some(interface.PrivateKey.into()),
+            public_key: Some(interface.PublicKey.into()),
+            peers: Vec::with_capacity(interface.PeerCount as usize),
         };
 
-        for _ in 0..wireguard_interface.PeersCount {
-            // # Safety:
-            // 1. `WireGuardGetConfiguration` writes a `WIREGUARD_PEER` immediately after the WIREGUARD_INTERFACE we read above.
-            // 2. We rely on Wireguard-NT to specify the number of peers written, and therefore we never read too many times unless Wireguard-NT (wrongly) tells us to
-            let peer = unsafe { reader.read::<WIREGUARD_PEER>() };
-            let flags = PeerFlags::from_bits_truncate(peer.Flags);
-
-            let endpoint = if flags.contains(PeerFlags::HAS_ENDPOINT) {
-                let endpoint = peer.Endpoint;
-                let address_family = unsafe { endpoint.si_family };
-                let endpoint = match address_family {
-                    AF_INET => {
-                        // #Safety
-                        // This enum is valid to access because the address is a [u8; 4] which is set properly by the call above,
-                        // and it can have any value.
-                        let octets = unsafe { endpoint.Ipv4.sin_addr.S_un.S_un_b };
-                        let address =
-                            Ipv4Addr::new(octets.s_b1, octets.s_b2, octets.s_b3, octets.s_b4);
-                        let port = u16::from_be(unsafe { endpoint.Ipv4.sin_port });
-                        SocketAddr::V4(SocketAddrV4::new(address, port))
-                    }
-                    AF_INET6 => {
-                        let octets = unsafe { endpoint.Ipv6.sin6_addr.u.Byte };
-                        let address = Ipv6Addr::from(octets);
-                        let port = u16::from_be(unsafe { endpoint.Ipv6.sin6_port });
-                        let flow_info = unsafe { endpoint.Ipv6.sin6_flowinfo };
-                        let scope_id = unsafe { endpoint.Ipv6.__bindgen_anon_1.sin6_scope_id };
-                        SocketAddr::V6(SocketAddrV6::new(address, port, flow_info, scope_id))
-                    }
-                    _ => {
-                        panic!("Illegal address family {}", address_family);
-                    }
-                };
-                Some(endpoint)
+        for peer in status.peers() {
+            let endpoint = if peer.Fields & RG_PEER_ENDPOINT != 0 {
+                from_sockaddr_inet(&peer.Endpoint)
             } else {
                 None
             };
 
-            let mut wg_peer = wireguard_uapi::get::Peer {
-                persistent_keepalive_interval: flags
-                    .contains(PeerFlags::HAS_PERSISTENT_KEEPALIVE)
-                    .then_some(peer.PersistentKeepalive)
+            let wg_peer = wireguard_uapi::get::Peer {
+                persistent_keepalive_interval: (peer.Fields & RG_PEER_KEEPALIVE != 0)
+                    .then_some(peer.KeepaliveSeconds)
                     .unwrap_or_default(),
-                public_key: flags
-                    .contains(PeerFlags::HAS_PUBLIC_KEY)
-                    .then_some(peer.PublicKey.into())
-                    .unwrap_or_default(),
-                preshared_key: flags
-                    .contains(PeerFlags::HAS_PRESHARED_KEY)
+                public_key: peer.PublicKey.into(),
+                preshared_key: (peer.Fields & RG_PEER_PRESHARED_KEY != 0)
                     .then_some(peer.PresharedKey.into())
                     .unwrap_or_default(),
                 endpoint,
@@ -860,46 +743,21 @@ impl Adapter {
                 rx_bytes: peer.RxBytes,
                 last_handshake_time: Self::windows_system_time_to_duration(peer.LastHandshake),
                 protocol_version: 1,
-                allowed_ips: Vec::with_capacity(peer.AllowedIPsCount as usize),
+                allowed_ips: prefixes(peer)
+                    .iter()
+                    .map(|prefix| {
+                        let ip = from_prefix(prefix);
+                        wireguard_uapi::get::AllowedIp {
+                            family: match ip {
+                                IpNet::V4(_) => 4,
+                                IpNet::V6(_) => 6,
+                            },
+                            ipaddr: ip.addr(),
+                            cidr_mask: ip.prefix_len(),
+                        }
+                    })
+                    .collect(),
             };
-            for _ in 0..peer.AllowedIPsCount {
-                // # Safety:
-                // 1. `WireGuardGetConfiguration` writes zero or more `WIREGUARD_ALLOWED_IP`s immediately after the WIREGUARD_PEER we read above.
-                // 2. We rely on Wireguard-NT to specify the number of allowed ips written, and therefore we never read too many times unless Wireguard-NT (wrongly) tells us to
-
-                let allowed_ip_raw = unsafe { reader.read::<WIREGUARD_ALLOWED_IP>() };
-                let prefix_length = allowed_ip_raw.Cidr;
-                let allowed_ip = match allowed_ip_raw.AddressFamily {
-                    AF_INET => {
-                        let octets = unsafe { allowed_ip_raw.Address.V4.S_un.S_un_b };
-                        let address = IpAddr::V4(Ipv4Addr::new(
-                            octets.s_b1,
-                            octets.s_b2,
-                            octets.s_b3,
-                            octets.s_b4,
-                        ));
-
-                        wireguard_uapi::get::AllowedIp {
-                            family: 4,
-                            ipaddr: address,
-                            cidr_mask: prefix_length,
-                        }
-                    }
-                    AF_INET6 => {
-                        let octets = unsafe { allowed_ip_raw.Address.V6.u.Byte };
-                        let address = IpAddr::V6(Ipv6Addr::from(octets));
-                        wireguard_uapi::get::AllowedIp {
-                            family: 6,
-                            ipaddr: address,
-                            cidr_mask: prefix_length,
-                        }
-                    }
-                    _ => {
-                        panic!("Illegal address family {}", allowed_ip_raw.AddressFamily);
-                    }
-                };
-                wg_peer.allowed_ips.push(allowed_ip);
-            }
             wg_interface.peers.push(wg_peer);
         }
 
@@ -908,87 +766,37 @@ impl Adapter {
 
     /// Gets the current configuration of this adapter
     pub fn get_config(&self) -> Result<WireguardInterface> {
-        // calling wireguard.WireGuardGetConfiguration with Bytes = 0 returns ERROR_MORE_DATA
-        // and updates Bytes to the correct value
-        let mut size = 0u32;
-        let res = unsafe {
-            self.wireguard
-                .WireGuardGetConfiguration(self.adapter.0, ptr::null_mut(), &mut size)
-        };
-        if windows_sys::Win32::Foundation::TRUE == res {
-            // This should not happen: WireGuard just successfully returned size=0
-            return Err(Error::Driver(std::io::Error::from_raw_os_error(
-                ERROR_NO_DATA as i32,
-            )));
-        }
-        let win32_error = unsafe { GetLastError() };
-        if ERROR_MORE_DATA != win32_error {
-            return Err(Error::Driver(std::io::Error::last_os_error()));
-        }
-        if 0 == size {
-            // This should not happen: WireGuard indicated ERROR_MORE_DATA, but returned size=0
-            return Err(Error::Driver(std::io::Error::from_raw_os_error(
-                ERROR_NO_DATA as i32,
-            )));
+        let status = self.query()?;
+        let interface = status.status();
+
+        let mut flags = InterfaceFlags::HAS_PUBLIC_KEY | InterfaceFlags::HAS_LISTEN_PORT;
+        if interface.Fields & RG_CONFIG_PRIVATE_KEY != 0 {
+            flags |= InterfaceFlags::HAS_PRIVATE_KEY;
         }
 
-        let align = align_of::<WIREGUARD_INTERFACE>();
-        let mut reader = StructReader::new(size as usize, align);
-        let res = unsafe {
-            self.wireguard.WireGuardGetConfiguration(
-                self.adapter.0,
-                reader.ptr_mut().cast(),
-                &mut size,
-            )
-        };
-        if windows_sys::Win32::Foundation::FALSE == res {
-            return Err(Error::Driver(std::io::Error::last_os_error()));
-        }
-
-        // # Safety:
-        // 1. `WireGuardGetConfiguration` writes a `WIREGUARD_INTERFACE` at offset 0 to the buffer we give it.
-        // 2. The buffer's alignment is set to be the proper alignment for a `WIREGUARD_INTERFACE` by the line above
-        // 3. We calculate the size of `reader` with the first call to `WireGuardGetConfiguration`. Wireguard writes at
-        //    least one `WIREGUARD_INTERFACE`, and size is updated accordingly, therefore `reader`'s allocation is at least
-        //    the size of a `WIREGUARD_INTERFACE`
-        let wireguard_interface = unsafe { reader.read::<WIREGUARD_INTERFACE>() };
         let mut wg_interface = WireguardInterface {
-            flags: wireguard_interface.Flags,
-            listen_port: wireguard_interface.ListenPort,
-            private_key: wireguard_interface.PrivateKey,
-            public_key: wireguard_interface.PublicKey,
-            peers: Vec::with_capacity(wireguard_interface.PeersCount as usize),
+            flags: flags.bits(),
+            listen_port: interface.ListenPort,
+            private_key: interface.PrivateKey,
+            public_key: interface.PublicKey,
+            peers: Vec::with_capacity(interface.PeerCount as usize),
         };
 
-        for _ in 0..wireguard_interface.PeersCount {
-            // # Safety:
-            // 1. `WireGuardGetConfiguration` writes a `WIREGUARD_PEER` immediately after the WIREGUARD_INTERFACE we read above.
-            // 2. We rely on Wireguard-NT to specify the number of peers written, and therefore we never read too many times unless Wireguard-NT (wrongly) tells us to
-            let peer = unsafe { reader.read::<WIREGUARD_PEER>() };
-            let endpoint = peer.Endpoint;
-            let address_family = unsafe { endpoint.si_family };
-            let endpoint = match address_family {
-                AF_INET => {
-                    // #Safety
-                    // This enum is valid to access because the address is a [u8; 4] which is set properly by the call above,
-                    // and it can have any value.
-                    let octets = unsafe { endpoint.Ipv4.sin_addr.S_un.S_un_b };
-                    let address = Ipv4Addr::new(octets.s_b1, octets.s_b2, octets.s_b3, octets.s_b4);
-                    let port = u16::from_be(unsafe { endpoint.Ipv4.sin_port });
-                    SocketAddr::V4(SocketAddrV4::new(address, port))
-                }
-                AF_INET6 => {
-                    let octets = unsafe { endpoint.Ipv6.sin6_addr.u.Byte };
-                    let address = Ipv6Addr::from(octets);
-                    let port = u16::from_be(unsafe { endpoint.Ipv6.sin6_port });
-                    let flow_info = unsafe { endpoint.Ipv6.sin6_flowinfo };
-                    let scope_id = unsafe { endpoint.Ipv6.__bindgen_anon_1.sin6_scope_id };
-                    SocketAddr::V6(SocketAddrV6::new(address, port, flow_info, scope_id))
-                }
-                _ => {
-                    panic!("Illegal address family {}", address_family);
-                }
+        for peer in status.peers() {
+            let mut flags = PeerFlags::HAS_PUBLIC_KEY;
+            if peer.Fields & RG_PEER_PRESHARED_KEY != 0 {
+                flags |= PeerFlags::HAS_PRESHARED_KEY;
+            }
+            if peer.Fields & RG_PEER_KEEPALIVE != 0 {
+                flags |= PeerFlags::HAS_PERSISTENT_KEEPALIVE;
+            }
+            let endpoint = if peer.Fields & RG_PEER_ENDPOINT != 0 {
+                flags |= PeerFlags::HAS_ENDPOINT;
+                from_sockaddr_inet(&peer.Endpoint)
+            } else {
+                None
             };
+
             let last_handshake = if peer.LastHandshake == 0 {
                 None
             } else {
@@ -999,42 +807,18 @@ impl Adapter {
                 Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(ns_from_unix_epoch))
             };
 
-            let mut wg_peer = WireguardPeer {
-                flags: peer.Flags,
+            wg_interface.peers.push(WireguardPeer {
+                flags: flags.bits(),
                 public_key: peer.PublicKey,
                 preshared_key: peer.PresharedKey,
-                persistent_keepalive: peer.PersistentKeepalive,
-                endpoint,
+                persistent_keepalive: peer.KeepaliveSeconds,
+                endpoint: endpoint
+                    .unwrap_or_else(|| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))),
                 tx_bytes: peer.TxBytes,
                 rx_bytes: peer.RxBytes,
                 last_handshake,
-                allowed_ips: Vec::with_capacity(peer.AllowedIPsCount as usize),
-            };
-            for _ in 0..peer.AllowedIPsCount {
-                // # Safety:
-                // 1. `WireGuardGetConfiguration` writes zero or more `WIREGUARD_ALLOWED_IP`s immediately after the WIREGUARD_PEER we read above.
-                // 2. We rely on Wireguard-NT to specify the number of allowed ips written, and therefore we never read too many times unless Wireguard-NT (wrongly) tells us to
-                let allowed_ip = unsafe { reader.read::<WIREGUARD_ALLOWED_IP>() };
-                let prefix_length = allowed_ip.Cidr;
-                let allowed_ip = match allowed_ip.AddressFamily {
-                    AF_INET => {
-                        let octets = unsafe { allowed_ip.Address.V4.S_un.S_un_b };
-                        let address =
-                            Ipv4Addr::new(octets.s_b1, octets.s_b2, octets.s_b3, octets.s_b4);
-                        IpNet::V4(Ipv4Net::new(address, prefix_length).expect("prefix is valid"))
-                    }
-                    AF_INET6 => {
-                        let octets = unsafe { allowed_ip.Address.V6.u.Byte };
-                        let address = Ipv6Addr::from(octets);
-                        IpNet::V6(Ipv6Net::new(address, prefix_length).expect("prefix is valid"))
-                    }
-                    _ => {
-                        panic!("Illegal address family {}", allowed_ip.AddressFamily);
-                    }
-                };
-                wg_peer.allowed_ips.push(allowed_ip);
-            }
-            wg_interface.peers.push(wg_peer);
+                allowed_ips: prefixes(peer).iter().map(from_prefix).collect(),
+            });
         }
         Ok(wg_interface)
     }
@@ -1078,9 +862,9 @@ pub struct WireguardInterface {
 
 impl Drop for Adapter {
     fn drop(&mut self) {
-        //Free adapter on drop
-        //This is why we need an Arc of wireguard, so we have access to it here
-        unsafe { self.wireguard.WireGuardCloseAdapter(self.adapter.0) };
+        //Release the tunnel on drop, which removes it if this handle created it
+        //This is why we need an Arc of rustguard, so we have access to it here
+        unsafe { (self.wireguard.RgTunnelRelease)(self.adapter.0) };
         self.adapter = UnsafeHandle(ptr::null_mut());
     }
 }
