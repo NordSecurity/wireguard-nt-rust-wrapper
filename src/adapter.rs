@@ -39,7 +39,7 @@ pub use crate::rustguard_raw::{
 ///
 /// The [`Adapter::create`] and [`Adapter::open`] functions serve as the entry point to using
 /// wireguard functionality
-use wireguard_uapi::{get, xplatform::set};
+use wireguard_uapi::{get, xplatform::cipher::Cipher, xplatform::set};
 
 /// `Adapter` holds the `RG_TUNNEL` handle and it's related functionality via `rustguard` wrapper
 pub struct Adapter {
@@ -243,6 +243,31 @@ fn new_peer_config(public_key: &[u8; 32]) -> RG_PEER_CONFIG {
     peer
 }
 
+fn cipher_suite(cipher: &Cipher) -> u8 {
+    match cipher {
+        Cipher::Chacha20Poly1305 => RG_CIPHER_SUITE_CHACHA20_POLY1305,
+        Cipher::Aegis256 => RG_CIPHER_SUITE_AEGIS256,
+        Cipher::Aegis256x2 => RG_CIPHER_SUITE_AEGIS256X2,
+        Cipher::Aegis256x4 => RG_CIPHER_SUITE_AEGIS256X4,
+    }
+}
+
+fn cipher_from_suite(suite: u8) -> Option<Cipher> {
+    match suite {
+        RG_CIPHER_SUITE_CHACHA20_POLY1305 => Some(Cipher::Chacha20Poly1305),
+        RG_CIPHER_SUITE_AEGIS256 => Some(Cipher::Aegis256),
+        RG_CIPHER_SUITE_AEGIS256X2 => Some(Cipher::Aegis256x2),
+        RG_CIPHER_SUITE_AEGIS256X4 => Some(Cipher::Aegis256x4),
+        _ => None,
+    }
+}
+
+/// The suite to initiate with, out of the ones a peer supports: AEGIS over ChaCha20-Poly1305, and
+/// of AEGIS the most parallel one
+fn preferred_cipher_suite(ciphers: &[Cipher]) -> Option<u8> {
+    ciphers.iter().map(cipher_suite).max()
+}
+
 /// A peer and the prefixes its RG_PEER_CONFIG points to
 struct PeerConfig {
     peer: RG_PEER_CONFIG,
@@ -364,6 +389,7 @@ impl Adapter {
         options: RG_CONFIG_OPTIONS,
         listen_port: u16,
         private_key: [u8; 32],
+        allowed_cipher_suites: u8,
         mut peers: Vec<PeerConfig>,
     ) -> Result<()> {
         // `peers` is not touched again, so the prefixes stay where these pointers point
@@ -381,7 +407,7 @@ impl Adapter {
             Fields: fields,
             Options: options,
             ListenPort: listen_port,
-            AllowedCipherSuites: 0,
+            AllowedCipherSuites: allowed_cipher_suites,
             Reserved: 0,
             PrivateKey: private_key,
             Peers: ptr_bits(peer_configs.as_ptr()),
@@ -438,11 +464,36 @@ impl Adapter {
             listen_port = port;
         }
 
+        // The tunnel accepts and initiates only with the suites it allows: allow the ones of every
+        // peer that has some (the driver always adds ChaCha20-Poly1305)
+        let mut allowed_cipher_suites = 0u8;
+        for ciphers in config
+            .peers
+            .iter()
+            .filter_map(|p| p.supported_ciphers.as_ref())
+        {
+            for cipher in ciphers {
+                allowed_cipher_suites |= 1 << cipher_suite(cipher);
+            }
+        }
+        if allowed_cipher_suites != 0 {
+            fields |= RG_CONFIG_CIPHER_SUITES;
+        }
+
         let peers = config
             .peers
             .iter()
             .map(|peer| {
                 let mut rg_peer = new_peer_config(&peer.public_key);
+
+                if let Some(suite) = peer
+                    .supported_ciphers
+                    .as_deref()
+                    .and_then(preferred_cipher_suite)
+                {
+                    rg_peer.Fields |= RG_PEER_CIPHER_SUITE;
+                    rg_peer.CipherSuite = suite;
+                }
 
                 if let Some(preshared_key) = &peer.preshared_key {
                     rg_peer.Fields |= RG_PEER_PRESHARED_KEY;
@@ -485,7 +536,14 @@ impl Adapter {
             })
             .collect();
 
-        self.apply(fields, options, listen_port, private_key, peers)
+        self.apply(
+            fields,
+            options,
+            listen_port,
+            private_key,
+            allowed_cipher_suites,
+            peers,
+        )
     }
 
     /// Sets the wireguard configuration of this adapter
@@ -534,6 +592,7 @@ impl Adapter {
             RG_CONFIG_REPLACE_PEERS,
             listen_port,
             private_key,
+            0,
             peers,
         )
     }
@@ -795,6 +854,13 @@ impl Adapter {
     /// It also fixes wrapper issues with timestamp underflow, and sets all
     /// required fields, e.g. flags, appropriately
     pub fn get_config_uapi(&self) -> Result<get::Device> {
+        Ok(self.get_config_uapi_with_ciphers()?.0)
+    }
+
+    /// [`Self::get_config_uapi`], with the suite of each peer's current session (in the same order
+    /// as the peers), which get::Peer has no field for. Only for peers with a cipher suite
+    /// configured (their supported_ciphers set): others always run ChaCha20-Poly1305
+    pub fn get_config_uapi_with_ciphers(&self) -> Result<(get::Device, Vec<Option<Cipher>>)> {
         let status = self.query()?;
         let interface = status.status();
 
@@ -808,8 +874,17 @@ impl Adapter {
             public_key: Some(interface.PublicKey.into()),
             peers: Vec::with_capacity(interface.PeerCount as usize),
         };
+        let mut ciphers = Vec::with_capacity(interface.PeerCount as usize);
 
         for peer in status.peers() {
+            let configured =
+                peer.Fields & RG_PEER_CIPHER_SUITE != 0 && peer.CipherSuite != RG_CIPHER_SUITE_NONE;
+            ciphers.push(
+                (configured && peer.Fields & RG_PEER_CURRENT_CIPHER_SUITE != 0)
+                    .then(|| cipher_from_suite(peer.CurrentCipherSuite))
+                    .flatten(),
+            );
+
             let endpoint = if peer.Fields & RG_PEER_ENDPOINT != 0 {
                 from_sockaddr_inet(&peer.Endpoint)
             } else {
@@ -847,7 +922,7 @@ impl Adapter {
             wg_interface.peers.push(wg_peer);
         }
 
-        Ok(wg_interface)
+        Ok((wg_interface, ciphers))
     }
 
     /// Gets the current configuration of this adapter

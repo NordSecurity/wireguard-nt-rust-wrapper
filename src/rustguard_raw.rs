@@ -45,6 +45,12 @@ pub struct RG_TUNNEL_INFO {
     pub Guid: GUID,
 }
 
+// RG_CIPHER_SUITE: NordLynx cipher suites, by their value in a handshake initiation; a set of
+// them is a bitmask (1 << suite each)
+pub const RG_CIPHER_SUITE_CHACHA20_POLY1305: u8 = 0;
+pub const RG_CIPHER_SUITE_AEGIS256: u8 = 1;
+pub const RG_CIPHER_SUITE_AEGIS256X2: u8 = 2;
+pub const RG_CIPHER_SUITE_AEGIS256X4: u8 = 3;
 pub const RG_CIPHER_SUITE_NONE: u8 = 0xFF;
 
 #[repr(C)]
