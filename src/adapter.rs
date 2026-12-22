@@ -6,7 +6,9 @@ use std::time::{Duration, SystemTime};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use widestring::U16CString;
 use windows_sys::Win32::{
-    Foundation::{ERROR_INVALID_STATE, ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS},
+    Foundation::{
+        ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_STATE, ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS,
+    },
     NetworkManagement::{
         IpHelper::{
             CreateIpForwardEntry2, CreateUnicastIpAddressEntry, GetIpInterfaceEntry,
@@ -26,13 +28,18 @@ use crate::rustguard_raw::{self, *};
 use crate::util::UnsafeHandle;
 use crate::wireguard_nt_raw::{WIREGUARD_INTERFACE_FLAG, WIREGUARD_PEER_FLAG};
 use crate::{Error, Result, Wireguard};
+use std::ffi::{c_void, CStr};
+
+pub use crate::rustguard_raw::{
+    LibfwCollectTpLiteStatsCallback, LibfwDnsMetrics, RG_FIREWALL_SIZES as FirewallSizes,
+};
 
 /// Representation of a wireGuard adapter with safe idiomatic bindings to the functionality provided by
 /// the Rg* C functions of rustguard.dll.
 ///
 /// The [`Adapter::create`] and [`Adapter::open`] functions serve as the entry point to using
 /// wireguard functionality
-use wireguard_uapi::{get, xplatform::set};
+use wireguard_uapi::{get, xplatform::cipher::Cipher, xplatform::set};
 
 /// `Adapter` holds the `RG_TUNNEL` handle and it's related functionality via `rustguard` wrapper
 pub struct Adapter {
@@ -236,6 +243,31 @@ fn new_peer_config(public_key: &[u8; 32]) -> RG_PEER_CONFIG {
     peer
 }
 
+fn cipher_suite(cipher: &Cipher) -> u8 {
+    match cipher {
+        Cipher::Chacha20Poly1305 => RG_CIPHER_SUITE_CHACHA20_POLY1305,
+        Cipher::Aegis256 => RG_CIPHER_SUITE_AEGIS256,
+        Cipher::Aegis256x2 => RG_CIPHER_SUITE_AEGIS256X2,
+        Cipher::Aegis256x4 => RG_CIPHER_SUITE_AEGIS256X4,
+    }
+}
+
+fn cipher_from_suite(suite: u8) -> Option<Cipher> {
+    match suite {
+        RG_CIPHER_SUITE_CHACHA20_POLY1305 => Some(Cipher::Chacha20Poly1305),
+        RG_CIPHER_SUITE_AEGIS256 => Some(Cipher::Aegis256),
+        RG_CIPHER_SUITE_AEGIS256X2 => Some(Cipher::Aegis256x2),
+        RG_CIPHER_SUITE_AEGIS256X4 => Some(Cipher::Aegis256x4),
+        _ => None,
+    }
+}
+
+/// The suite to initiate with, out of the ones a peer supports: AEGIS over ChaCha20-Poly1305, and
+/// of AEGIS the most parallel one
+fn preferred_cipher_suite(ciphers: &[Cipher]) -> Option<u8> {
+    ciphers.iter().map(cipher_suite).max()
+}
+
 /// A peer and the prefixes its RG_PEER_CONFIG points to
 struct PeerConfig {
     peer: RG_PEER_CONFIG,
@@ -357,6 +389,7 @@ impl Adapter {
         options: RG_CONFIG_OPTIONS,
         listen_port: u16,
         private_key: [u8; 32],
+        allowed_cipher_suites: u8,
         mut peers: Vec<PeerConfig>,
     ) -> Result<()> {
         // `peers` is not touched again, so the prefixes stay where these pointers point
@@ -374,7 +407,7 @@ impl Adapter {
             Fields: fields,
             Options: options,
             ListenPort: listen_port,
-            AllowedCipherSuites: 0,
+            AllowedCipherSuites: allowed_cipher_suites,
             Reserved: 0,
             PrivateKey: private_key,
             Peers: ptr_bits(peer_configs.as_ptr()),
@@ -431,11 +464,36 @@ impl Adapter {
             listen_port = port;
         }
 
+        // The tunnel accepts and initiates only with the suites it allows: allow the ones of every
+        // peer that has some (the driver always adds ChaCha20-Poly1305)
+        let mut allowed_cipher_suites = 0u8;
+        for ciphers in config
+            .peers
+            .iter()
+            .filter_map(|p| p.supported_ciphers.as_ref())
+        {
+            for cipher in ciphers {
+                allowed_cipher_suites |= 1 << cipher_suite(cipher);
+            }
+        }
+        if allowed_cipher_suites != 0 {
+            fields |= RG_CONFIG_CIPHER_SUITES;
+        }
+
         let peers = config
             .peers
             .iter()
             .map(|peer| {
                 let mut rg_peer = new_peer_config(&peer.public_key);
+
+                if let Some(suite) = peer
+                    .supported_ciphers
+                    .as_deref()
+                    .and_then(preferred_cipher_suite)
+                {
+                    rg_peer.Fields |= RG_PEER_CIPHER_SUITE;
+                    rg_peer.CipherSuite = suite;
+                }
 
                 if let Some(preshared_key) = &peer.preshared_key {
                     rg_peer.Fields |= RG_PEER_PRESHARED_KEY;
@@ -478,7 +536,14 @@ impl Adapter {
             })
             .collect();
 
-        self.apply(fields, options, listen_port, private_key, peers)
+        self.apply(
+            fields,
+            options,
+            listen_port,
+            private_key,
+            allowed_cipher_suites,
+            peers,
+        )
     }
 
     /// Sets the wireguard configuration of this adapter
@@ -527,6 +592,7 @@ impl Adapter {
             RG_CONFIG_REPLACE_PEERS,
             listen_port,
             private_key,
+            0,
             peers,
         )
     }
@@ -688,6 +754,85 @@ impl Adapter {
         unsafe { (self.wireguard.RgTunnelSetDriverLog)(self.adapter.0, mode) == ERROR_SUCCESS }
     }
 
+    /// Whether rustguard.dll has the firewall (it was built with its firewall feature). Without
+    /// it the firewall and TP-Lite methods fail with `ERROR_CALL_NOT_IMPLEMENTED`.
+    pub fn has_firewall(&self) -> bool {
+        self.wireguard.firewall.is_some()
+    }
+
+    fn firewall(&self) -> Result<&RgFirewall> {
+        self.wireguard.firewall.as_ref().ok_or_else(|| {
+            Error::Driver(std::io::Error::from_raw_os_error(
+                ERROR_CALL_NOT_IMPLEMENTED as i32,
+            ))
+        })
+    }
+
+    /// Switches the adapter's firewall (libfirewall, run inside the driver) on or off.
+    /// Switching on allocates its tables in full, `sizes` or libfirewall's defaults, and applies
+    /// the chain and TP-Lite collection set while it was off; switching off frees them, keeping
+    /// the chain and TP-Lite collection.
+    pub fn firewall_set_enabled(&self, enabled: bool, sizes: Option<FirewallSizes>) -> Result<()> {
+        let fw = self.firewall()?;
+        let sizes_ptr = sizes
+            .as_ref()
+            .map_or(ptr::null(), |s| s as *const FirewallSizes);
+        rg_result(unsafe { (fw.RgFirewallSetEnabled)(self.adapter.0, enabled as i32, sizes_ptr) })
+    }
+
+    /// Whether the adapter's firewall is on, and the table sizes last set
+    pub fn firewall_enabled(&self) -> Result<(bool, FirewallSizes)> {
+        let fw = self.firewall()?;
+        let mut enabled = 0;
+        let mut sizes = FirewallSizes::default();
+        rg_result(unsafe { (fw.RgFirewallGetEnabled)(self.adapter.0, &mut enabled, &mut sizes) })?;
+        Ok((enabled != 0, sizes))
+    }
+
+    /// Sets the firewall's chain (libfirewall's `libfw_configure_chain_v2`), or removes it with a
+    /// null `chain` (everything is accepted). Kept while the firewall is off. A chain the driver
+    /// refuses (`ERROR_INVALID_PARAMETER`) changes nothing.
+    ///
+    /// # Safety
+    /// `chain` is null or points to a valid libfirewall `LibfwChainV2`: its rules, their filters
+    /// and their action data, all valid for the duration of the call (they are copied).
+    pub unsafe fn firewall_set_chain(&self, chain: *const c_void) -> Result<()> {
+        let fw = self.firewall()?;
+        rg_result(unsafe { (fw.RgFirewallSetChain)(self.adapter.0, chain) })
+    }
+
+    /// Resets the tracked connections of the peer with `public_key` (libfirewall's
+    /// `libfw_trigger_stale_connection_close`): TCP resets, and ICMP port unreachables for UDP, to
+    /// this device's stack. Does nothing with the firewall off.
+    pub fn firewall_reset_peer(&self, public_key: &[u8; 32]) -> Result<()> {
+        let fw = self.firewall()?;
+        rg_result(unsafe { (fw.RgFirewallResetPeer)(self.adapter.0, public_key.as_ptr()) })
+    }
+
+    /// Starts TP-Lite stats collection (libfirewall's `libfw_enable_tp_lite_stats_collection`),
+    /// `config` being its JSON. `callback` gets the stats, with `context`, from a thread of the
+    /// driver's tunnel (the domain strings are valid only during the call). Replaces a
+    /// collection started before.
+    ///
+    /// # Safety
+    /// `callback` may be called with `context` from any thread, until [`Self::tp_lite_stop`]
+    /// returns or the adapter is dropped.
+    pub unsafe fn tp_lite_start(
+        &self,
+        config: &CStr,
+        callback: LibfwCollectTpLiteStatsCallback,
+        context: *mut c_void,
+    ) -> Result<()> {
+        let fw = self.firewall()?;
+        rg_result(unsafe { (fw.RgTpLiteStart)(self.adapter.0, config.as_ptr(), callback, context) })
+    }
+
+    /// Stops TP-Lite stats collection; when it returns the callback is no longer called
+    pub fn tp_lite_stop(&self) -> Result<()> {
+        let fw = self.firewall()?;
+        rg_result(unsafe { (fw.RgTpLiteStop)(self.adapter.0) })
+    }
+
     // Conversion from Windows NT time format (UTC, 100ns since 1/1/1601)
     fn windows_system_time_to_duration(windows_system_time: u64) -> Duration {
         if 0 == windows_system_time {
@@ -709,6 +854,13 @@ impl Adapter {
     /// It also fixes wrapper issues with timestamp underflow, and sets all
     /// required fields, e.g. flags, appropriately
     pub fn get_config_uapi(&self) -> Result<get::Device> {
+        Ok(self.get_config_uapi_with_ciphers()?.0)
+    }
+
+    /// [`Self::get_config_uapi`], with the suite of each peer's current session (in the same order
+    /// as the peers), which get::Peer has no field for. Only for peers with a cipher suite
+    /// configured (their supported_ciphers set): others always run ChaCha20-Poly1305
+    pub fn get_config_uapi_with_ciphers(&self) -> Result<(get::Device, Vec<Option<Cipher>>)> {
         let status = self.query()?;
         let interface = status.status();
 
@@ -722,8 +874,17 @@ impl Adapter {
             public_key: Some(interface.PublicKey.into()),
             peers: Vec::with_capacity(interface.PeerCount as usize),
         };
+        let mut ciphers = Vec::with_capacity(interface.PeerCount as usize);
 
         for peer in status.peers() {
+            let configured =
+                peer.Fields & RG_PEER_CIPHER_SUITE != 0 && peer.CipherSuite != RG_CIPHER_SUITE_NONE;
+            ciphers.push(
+                (configured && peer.Fields & RG_PEER_CURRENT_CIPHER_SUITE != 0)
+                    .then(|| cipher_from_suite(peer.CurrentCipherSuite))
+                    .flatten(),
+            );
+
             let endpoint = if peer.Fields & RG_PEER_ENDPOINT != 0 {
                 from_sockaddr_inet(&peer.Endpoint)
             } else {
@@ -761,7 +922,7 @@ impl Adapter {
             wg_interface.peers.push(wg_peer);
         }
 
-        Ok(wg_interface)
+        Ok((wg_interface, ciphers))
     }
 
     /// Gets the current configuration of this adapter

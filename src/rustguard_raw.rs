@@ -45,6 +45,12 @@ pub struct RG_TUNNEL_INFO {
     pub Guid: GUID,
 }
 
+// RG_CIPHER_SUITE: NordLynx cipher suites, by their value in a handshake initiation; a set of
+// them is a bitmask (1 << suite each)
+pub const RG_CIPHER_SUITE_CHACHA20_POLY1305: u8 = 0;
+pub const RG_CIPHER_SUITE_AEGIS256: u8 = 1;
+pub const RG_CIPHER_SUITE_AEGIS256X2: u8 = 2;
+pub const RG_CIPHER_SUITE_AEGIS256X4: u8 = 3;
 pub const RG_CIPHER_SUITE_NONE: u8 = 0xFF;
 
 #[repr(C)]
@@ -164,6 +170,35 @@ pub const RG_DRIVER_LOG_OFF: RG_DRIVER_LOG = 0;
 pub const RG_DRIVER_LOG_ON: RG_DRIVER_LOG = 1;
 pub const RG_DRIVER_LOG_ON_WITH_INDEX: RG_DRIVER_LOG = 2;
 
+/// Entries in each of the firewall's tables; 0 = libfirewall's default (8192)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RG_FIREWALL_SIZES {
+    pub Tcp: u32,
+    pub Udp: u32,
+    pub Icmp: u32,
+    pub Fragments: u32,
+}
+
+/// libfirewall's `LibfwCollectTpLiteStatsCallback`. The domain list (`LibfwBlockedDomain`s)
+/// and the metrics (`LibfwDnsMetrics`, passed by value: three `u32`s) are libfirewall's types,
+/// which this crate leaves to its users.
+pub type LibfwCollectTpLiteStatsCallback = unsafe extern "C" fn(
+    data: *mut core::ffi::c_void,
+    domains: *const core::ffi::c_void,
+    num_blocked_domains: usize,
+    metrics: LibfwDnsMetrics,
+);
+
+/// libfirewall's `LibfwDnsMetrics`, needed by value in the callback type
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LibfwDnsMetrics {
+    pub num_requests: u32,
+    pub num_responses: u32,
+    pub num_cache_hits: u32,
+}
+
 // Layouts from rustguard.h, identical on every platform
 const _: () = {
     assert!(size_of::<RG_TUNNEL_PARAMS>() == 32);
@@ -174,6 +209,8 @@ const _: () = {
     assert!(size_of::<RG_CONFIG>() == 64);
     assert!(size_of::<RG_PEER_STATUS>() == 144);
     assert!(size_of::<RG_STATUS>() == 88);
+    assert!(size_of::<RG_FIREWALL_SIZES>() == 16);
+    assert!(size_of::<LibfwDnsMetrics>() == 12);
 };
 
 /// Widens a pointer to an `RG_PTR` field
@@ -210,6 +247,49 @@ pub struct rustguard {
         unsafe extern "system" fn(Tunnel: *mut RG_TUNNEL, Mode: RG_DRIVER_LOG) -> DWORD,
     pub RgDriverGetVersion: unsafe extern "system" fn(Version: *mut DWORD) -> DWORD,
     pub RgDriverUninstall: unsafe extern "system" fn() -> DWORD,
+    /// The firewall's functions: only in a rustguard.dll built with its firewall feature
+    pub firewall: Option<RgFirewall>,
+}
+
+/// rustguard.dll's firewall and TP-Lite functions (`RG_FIREWALL` in rustguard.h)
+#[derive(Clone, Copy)]
+pub struct RgFirewall {
+    pub RgFirewallSetEnabled: unsafe extern "system" fn(
+        Tunnel: *mut RG_TUNNEL,
+        Enabled: BOOL,
+        Sizes: *const RG_FIREWALL_SIZES,
+    ) -> DWORD,
+    pub RgFirewallGetEnabled: unsafe extern "system" fn(
+        Tunnel: *mut RG_TUNNEL,
+        Enabled: *mut BOOL,
+        Sizes: *mut RG_FIREWALL_SIZES,
+    ) -> DWORD,
+    /// `Chain` is a libfirewall `LibfwChainV2`, or null
+    pub RgFirewallSetChain:
+        unsafe extern "system" fn(Tunnel: *mut RG_TUNNEL, Chain: *const core::ffi::c_void) -> DWORD,
+    pub RgFirewallResetPeer:
+        unsafe extern "system" fn(Tunnel: *mut RG_TUNNEL, PublicKey: *const u8) -> DWORD,
+    pub RgTpLiteStart: unsafe extern "system" fn(
+        Tunnel: *mut RG_TUNNEL,
+        Config: *const core::ffi::c_char,
+        Callback: LibfwCollectTpLiteStatsCallback,
+        Context: *mut core::ffi::c_void,
+    ) -> DWORD,
+    pub RgTpLiteStop: unsafe extern "system" fn(Tunnel: *mut RG_TUNNEL) -> DWORD,
+}
+
+impl RgFirewall {
+    /// Looks up all the firewall's functions: none if any is missing
+    unsafe fn from_library(library: &::libloading::Library) -> Option<Self> {
+        Some(Self {
+            RgFirewallSetEnabled: *library.get(b"RgFirewallSetEnabled\0").ok()?,
+            RgFirewallGetEnabled: *library.get(b"RgFirewallGetEnabled\0").ok()?,
+            RgFirewallSetChain: *library.get(b"RgFirewallSetChain\0").ok()?,
+            RgFirewallResetPeer: *library.get(b"RgFirewallResetPeer\0").ok()?,
+            RgTpLiteStart: *library.get(b"RgTpLiteStart\0").ok()?,
+            RgTpLiteStop: *library.get(b"RgTpLiteStop\0").ok()?,
+        })
+    }
 }
 
 impl rustguard {
@@ -241,6 +321,7 @@ impl rustguard {
             RgTunnelSetDriverLog: *__library.get(b"RgTunnelSetDriverLog\0")?,
             RgDriverGetVersion: *__library.get(b"RgDriverGetVersion\0")?,
             RgDriverUninstall: *__library.get(b"RgDriverUninstall\0")?,
+            firewall: RgFirewall::from_library(&__library),
             __library,
         })
     }
