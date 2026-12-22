@@ -6,7 +6,9 @@ use std::time::{Duration, SystemTime};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use widestring::U16CString;
 use windows_sys::Win32::{
-    Foundation::{ERROR_INVALID_STATE, ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS},
+    Foundation::{
+        ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_STATE, ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS,
+    },
     NetworkManagement::{
         IpHelper::{
             CreateIpForwardEntry2, CreateUnicastIpAddressEntry, GetIpInterfaceEntry,
@@ -26,6 +28,11 @@ use crate::rustguard_raw::{self, *};
 use crate::util::UnsafeHandle;
 use crate::wireguard_nt_raw::{WIREGUARD_INTERFACE_FLAG, WIREGUARD_PEER_FLAG};
 use crate::{Error, Result, Wireguard};
+use std::ffi::{c_void, CStr};
+
+pub use crate::rustguard_raw::{
+    LibfwCollectTpLiteStatsCallback, LibfwDnsMetrics, RG_FIREWALL_SIZES as FirewallSizes,
+};
 
 /// Representation of a wireGuard adapter with safe idiomatic bindings to the functionality provided by
 /// the Rg* C functions of rustguard.dll.
@@ -686,6 +693,85 @@ impl Adapter {
             AdapterLoggingLevel::OnWithPrefix => RG_DRIVER_LOG_ON_WITH_INDEX,
         };
         unsafe { (self.wireguard.RgTunnelSetDriverLog)(self.adapter.0, mode) == ERROR_SUCCESS }
+    }
+
+    /// Whether rustguard.dll has the firewall (it was built with its firewall feature). Without
+    /// it the firewall and TP-Lite methods fail with `ERROR_CALL_NOT_IMPLEMENTED`.
+    pub fn has_firewall(&self) -> bool {
+        self.wireguard.firewall.is_some()
+    }
+
+    fn firewall(&self) -> Result<&RgFirewall> {
+        self.wireguard.firewall.as_ref().ok_or_else(|| {
+            Error::Driver(std::io::Error::from_raw_os_error(
+                ERROR_CALL_NOT_IMPLEMENTED as i32,
+            ))
+        })
+    }
+
+    /// Switches the adapter's firewall (libfirewall, run inside the driver) on or off.
+    /// Switching on allocates its tables in full, `sizes` or libfirewall's defaults, and applies
+    /// the chain and TP-Lite collection set while it was off; switching off frees them, keeping
+    /// the chain and TP-Lite collection.
+    pub fn firewall_set_enabled(&self, enabled: bool, sizes: Option<FirewallSizes>) -> Result<()> {
+        let fw = self.firewall()?;
+        let sizes_ptr = sizes
+            .as_ref()
+            .map_or(ptr::null(), |s| s as *const FirewallSizes);
+        rg_result(unsafe { (fw.RgFirewallSetEnabled)(self.adapter.0, enabled as i32, sizes_ptr) })
+    }
+
+    /// Whether the adapter's firewall is on, and the table sizes last set
+    pub fn firewall_enabled(&self) -> Result<(bool, FirewallSizes)> {
+        let fw = self.firewall()?;
+        let mut enabled = 0;
+        let mut sizes = FirewallSizes::default();
+        rg_result(unsafe { (fw.RgFirewallGetEnabled)(self.adapter.0, &mut enabled, &mut sizes) })?;
+        Ok((enabled != 0, sizes))
+    }
+
+    /// Sets the firewall's chain (libfirewall's `libfw_configure_chain_v2`), or removes it with a
+    /// null `chain` (everything is accepted). Kept while the firewall is off. A chain the driver
+    /// refuses (`ERROR_INVALID_PARAMETER`) changes nothing.
+    ///
+    /// # Safety
+    /// `chain` is null or points to a valid libfirewall `LibfwChainV2`: its rules, their filters
+    /// and their action data, all valid for the duration of the call (they are copied).
+    pub unsafe fn firewall_set_chain(&self, chain: *const c_void) -> Result<()> {
+        let fw = self.firewall()?;
+        rg_result(unsafe { (fw.RgFirewallSetChain)(self.adapter.0, chain) })
+    }
+
+    /// Resets the tracked connections of the peer with `public_key` (libfirewall's
+    /// `libfw_trigger_stale_connection_close`): TCP resets, and ICMP port unreachables for UDP, to
+    /// this device's stack. Does nothing with the firewall off.
+    pub fn firewall_reset_peer(&self, public_key: &[u8; 32]) -> Result<()> {
+        let fw = self.firewall()?;
+        rg_result(unsafe { (fw.RgFirewallResetPeer)(self.adapter.0, public_key.as_ptr()) })
+    }
+
+    /// Starts TP-Lite stats collection (libfirewall's `libfw_enable_tp_lite_stats_collection`),
+    /// `config` being its JSON. `callback` gets the stats, with `context`, from a thread of the
+    /// driver's tunnel (the domain strings are valid only during the call). Replaces a
+    /// collection started before.
+    ///
+    /// # Safety
+    /// `callback` may be called with `context` from any thread, until [`Self::tp_lite_stop`]
+    /// returns or the adapter is dropped.
+    pub unsafe fn tp_lite_start(
+        &self,
+        config: &CStr,
+        callback: LibfwCollectTpLiteStatsCallback,
+        context: *mut c_void,
+    ) -> Result<()> {
+        let fw = self.firewall()?;
+        rg_result(unsafe { (fw.RgTpLiteStart)(self.adapter.0, config.as_ptr(), callback, context) })
+    }
+
+    /// Stops TP-Lite stats collection; when it returns the callback is no longer called
+    pub fn tp_lite_stop(&self) -> Result<()> {
+        let fw = self.firewall()?;
+        rg_result(unsafe { (fw.RgTpLiteStop)(self.adapter.0) })
     }
 
     // Conversion from Windows NT time format (UTC, 100ns since 1/1/1601)
